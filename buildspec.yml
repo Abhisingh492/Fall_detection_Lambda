@@ -4,6 +4,7 @@ env:
   variables:
     PACKAGE_DIR: build
     ARTIFACT_NAME: lambda_package.zip
+    LAMBDA_FUNCTION_NAME: VideoProcessorFunction
 
 phases:
   install:
@@ -23,10 +24,8 @@ phases:
       # add any extra modules you need in the package (e.g., utils/)
       - cd $PACKAGE_DIR
       - zip -r ../$ARTIFACT_NAME .
+      - cd ..
   post_build:
     commands:
-      - echo "Created artifact $ARTIFACT_NAME"
-
-artifacts:
-  files:
-    - lambda_package.zip
+      - echo "Updating Lambda function code"
+      - aws lambda update-function-code --function-name $LAMBDA_FUNCTION_NAME --zip-file fileb://$ARTIFACT_NAME
