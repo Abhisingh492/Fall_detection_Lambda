@@ -1,0 +1,32 @@
+version: 0.2
+
+env:
+  variables:
+    PACKAGE_DIR: build
+    ARTIFACT_NAME: lambda_package.zip
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+  pre_build:
+    commands:
+      - echo "Cleaning previous build output"
+      - rm -rf $PACKAGE_DIR
+      - mkdir -p $PACKAGE_DIR
+  build:
+    commands:
+      - echo "Installing dependencies into $PACKAGE_DIR"
+      - pip install -r requirements.txt -t $PACKAGE_DIR
+      - echo "Copying Lambda source files"
+      - cp lambda_function.py $PACKAGE_DIR/
+      # add any extra modules you need in the package (e.g., utils/)
+      - cd $PACKAGE_DIR
+      - zip -r ../$ARTIFACT_NAME .
+  post_build:
+    commands:
+      - echo "Created artifact $ARTIFACT_NAME"
+
+artifacts:
+  files:
+    - lambda_package.zip
