@@ -4,10 +4,11 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from google.api_core import exceptions as gae_exceptions
 import google.generativeai as genai
 
 
@@ -15,10 +16,20 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 _S3_CLIENT = boto3.client("s3")
+_CLOUDWATCH_CLIENT = boto3.client("cloudwatch")
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-2.5-pro")
 OUTPUT_BUCKET = os.environ.get("OUTPUT_BUCKET")
 OUTPUT_PREFIX = os.environ.get("OUTPUT_PREFIX", "analysis/")
+GEMINI_MAX_ATTEMPTS = int(os.environ.get("GEMINI_MAX_ATTEMPTS", "3"))
+GEMINI_RETRY_BASE_DELAY = float(os.environ.get("GEMINI_RETRY_BASE_DELAY", "2.0"))
+METRICS_NAMESPACE = os.environ.get("METRICS_NAMESPACE", "FallDetection")
+PROVIDER_NAME = os.environ.get("PROVIDER_NAME", "gemini")
+_RETRYABLE_GEMINI_ERRORS = (
+    gae_exceptions.InternalServerError,
+    gae_exceptions.ServiceUnavailable,
+    gae_exceptions.DeadlineExceeded,
+)
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -77,27 +88,39 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
     logger.info("Uploading %s to Gemini file API", video_path)
     uploaded_file = genai.upload_file(path=str(video_path))
 
+    latency_ms: Optional[float] = None
+    token_count_total: Optional[int] = None
+
     try:
         file_resource = wait_for_gemini_file(uploaded_file.name)
 
         prompt = (
-            "You are an expert safety observer. Watch the provided video and "
-            "determine if any person experiences a fall. Respond with JSON "
-            "using keys timestamp (ISO8601 UTC string of earliest fall moment "
-            "or null), falling (boolean indicating whether a fall occurs), and "
-            "short_description (concise narrative <= 2 sentences). If no fall "
-            "occurs, set falling to false and timestamp to null."
+            "You are an expert safety observer. Watch the provided video carefully. "
+            "Respond with exactly one JSON object (no array wrapper) containing the keys "
+            "\"Timestamp\", \"fall\", \"fakefall\", \"objects_present\", and \"description\". "
+            "\"Timestamp\" must be an ISO 8601 UTC timestamp string representing the earliest "
+            "moment a fall occurs, or null if no fall happens. "
+            "\"fall\" must be true only when a person experiences an unintended fall; otherwise false. "
+            "\"fakefall\" must be true only when any fall appears staged or intentionally acted. "
+            "\"objects_present\" must be a comma-separated string listing every distinct person or object visible. "
+            "\"description\" must summarize the entire video in two to three sentences. "
+            "Do not include confidence or latency in the response and return only the JSON object."
         )
 
+        generation_parts: list[Any] = [file_resource, prompt]
+        try:
+            token_counter = model.count_tokens(generation_parts)
+            token_count_total = getattr(token_counter, "total_tokens", None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Gemini count_tokens failed: %s", exc)
+
         logger.info("Requesting Gemini analysis with model=%s", GEMINI_MODEL)
-        response = model.generate_content(
-            [file_resource, prompt],
-            generation_config={
-                "temperature": 0,
-                "candidate_count": 1,
-                "response_mime_type": "application/json",
-            },
+        start_time = time.perf_counter()
+        response = _call_gemini_with_retries(
+            model,
+            generation_parts,
         )
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
     finally:
         try:
             genai.delete_file(uploaded_file.name)
@@ -112,24 +135,94 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
         logger.error("Gemini response is not valid JSON: %s", exc)
         raise
 
+    usage_metadata = getattr(response, "usage_metadata", None)
+    prompt_tokens = getattr(usage_metadata, "prompt_token_count", None) if usage_metadata else None
+    response_tokens = (
+        getattr(usage_metadata, "candidates_token_count", None) if usage_metadata else None
+    )
+    total_tokens = getattr(usage_metadata, "total_token_count", None) if usage_metadata else None
+    if total_tokens is None:
+        total_tokens = token_count_total
+
     validate_output_schema(parsed)
-    return parsed
+    fall_detected = bool(parsed["fall"])
+    confidence_percent = 100.0 if fall_detected else 0.0
+    latency_value = float(latency_ms) if latency_ms is not None else None
+    result_payload = {
+        "Timestamp": parsed["Timestamp"],
+        "fall": fall_detected,
+        "fakefall": bool(parsed["fakefall"]),
+        "objects_present": parsed["objects_present"].strip(),
+        "confidence": confidence_percent,
+        "latency": latency_value,
+        "description": parsed["description"].strip(),
+    }
+
+    publish_provider_metrics(
+        provider=PROVIDER_NAME,
+        model=GEMINI_MODEL,
+        latency_ms=latency_ms,
+        confidence=1.0 if fall_detected else 0.0,
+        prompt_tokens=prompt_tokens,
+        response_tokens=response_tokens,
+        total_tokens=total_tokens,
+        count_tokens_total=token_count_total,
+    )
+
+    return result_payload
+
+def _call_gemini_with_retries(model: Any, parts: list[Any]) -> Any:
+    """
+    Invokes Gemini generate_content with simple exponential backoff handling
+    for transient server-side failures.
+    """
+    for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        try:
+            return model.generate_content(
+                parts,
+                generation_config={
+                    "temperature": 0,
+                    "candidate_count": 1,
+                    "response_mime_type": "application/json",
+                },
+            )
+        except _RETRYABLE_GEMINI_ERRORS as exc:
+            if attempt == GEMINI_MAX_ATTEMPTS:
+                logger.error(
+                    "Gemini generate_content failed after %s attempts: %s",
+                    attempt,
+                    exc,
+                )
+                raise
+
+            delay = GEMINI_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            logger.warning(
+                "Gemini generate_content attempt %s/%s failed with %s; retrying in %.1f seconds",
+                attempt,
+                GEMINI_MAX_ATTEMPTS,
+                exc.__class__.__name__,
+                delay,
+            )
+            time.sleep(delay)
 
 
 def validate_output_schema(payload: Dict[str, Any]) -> None:
     """Basic validation to ensure Gemini response matches expected schema."""
-    required_keys = {"timestamp", "falling", "short_description"}
+    required_keys = {"Timestamp", "fall", "fakefall", "objects_present", "description"}
     if not required_keys.issubset(payload):
         missing = required_keys - payload.keys()
         raise ValueError(f"Gemini response missing keys: {', '.join(sorted(missing))}")
 
-    if payload["timestamp"] is not None and not isinstance(payload["timestamp"], str):
-        raise TypeError("timestamp must be a string or null")
-    if not isinstance(payload["falling"], bool):
-        raise TypeError("falling must be a boolean")
-    if not isinstance(payload["short_description"], str):
-        raise TypeError("short_description must be a string")
-
+    if payload["Timestamp"] is not None and not isinstance(payload["Timestamp"], str):
+        raise TypeError("Timestamp must be a string or null")
+    if not isinstance(payload["fall"], bool):
+        raise TypeError("fall must be a boolean")
+    if not isinstance(payload["fakefall"], bool):
+        raise TypeError("fakefall must be a boolean")
+    if not isinstance(payload["objects_present"], str):
+        raise TypeError("objects_present must be a string")
+    if not isinstance(payload["description"], str):
+        raise TypeError("description must be a string")
 
 def build_output_key(source_key: str) -> str:
     """
@@ -180,3 +273,92 @@ def wait_for_gemini_file(file_name: str, *, timeout: int = 120, poll: float = 3.
 
         logger.info("Waiting for Gemini file %s to become ACTIVE (current state: %s)", file_name, state_name)
         time.sleep(poll)
+
+def publish_provider_metrics(
+    *,
+    provider: str,
+    model: str,
+    latency_ms: Optional[float],
+    confidence: Optional[float],
+    prompt_tokens: Optional[int],
+    response_tokens: Optional[int],
+    total_tokens: Optional[int],
+    count_tokens_total: Optional[int],
+) -> None:
+    """Sends inference metrics to CloudWatch; tolerates transient failures."""
+    metric_data: list[Dict[str, Any]] = []
+    dimensions = [
+        {"Name": "Provider", "Value": provider},
+        {"Name": "Model", "Value": model},
+    ]
+
+    if latency_ms is not None:
+        metric_data.append(
+            {
+                "MetricName": "InferenceLatency",
+                "Dimensions": dimensions,
+                "Unit": "Milliseconds",
+                "Value": float(latency_ms),
+            }
+        )
+
+    if confidence is not None:
+        metric_data.append(
+            {
+                "MetricName": "ResponseConfidence",
+                "Dimensions": dimensions,
+                "Unit": "None",
+                "Value": float(confidence),
+            }
+        )
+
+    if prompt_tokens is not None:
+        metric_data.append(
+            {
+                "MetricName": "PromptTokens",
+                "Dimensions": dimensions,
+                "Unit": "Count",
+                "Value": float(prompt_tokens),
+            }
+        )
+
+    if response_tokens is not None:
+        metric_data.append(
+            {
+                "MetricName": "ResponseTokens",
+                "Dimensions": dimensions,
+                "Unit": "Count",
+                "Value": float(response_tokens),
+            }
+        )
+
+    if total_tokens is not None:
+        metric_data.append(
+            {
+                "MetricName": "TotalTokens",
+                "Dimensions": dimensions,
+                "Unit": "Count",
+                "Value": float(total_tokens),
+            }
+        )
+
+    if count_tokens_total is not None:
+        metric_data.append(
+            {
+                "MetricName": "CountTokensTotal",
+                "Dimensions": dimensions,
+                "Unit": "Count",
+                "Value": float(count_tokens_total),
+            }
+        )
+
+    if not metric_data:
+        return
+
+    try:
+        _CLOUDWATCH_CLIENT.put_metric_data(
+            Namespace=METRICS_NAMESPACE,
+            MetricData=metric_data,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to publish metrics to CloudWatch: %s", exc)
