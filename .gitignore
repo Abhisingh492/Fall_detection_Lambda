@@ -208,4 +208,12 @@ __marimo__/
 
 
 # Streamlit
-streamlit_app/
+# streamlit_app/ is intentionally committed (the frontend source).
+# Only local secrets and build artifacts are ignored below.
+.streamlit/secrets.toml
+
+# Fall Detection Lambda local artifacts
+.env
+.envrc
+*.zip
+unzipped_package/
