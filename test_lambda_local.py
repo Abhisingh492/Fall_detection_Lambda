@@ -25,6 +25,13 @@ from dotenv import load_dotenv
 # Load .env before importing lambda_function so env vars are available.
 load_dotenv()
 
+API_KEY = os.environ.get("GEMINI_API_KEY")
+if API_KEY:
+    masked = f"{API_KEY[:4]}...{API_KEY[-4:]}" if len(API_KEY) > 8 else "***"
+    print(f"🔑 Using API key (masked): {masked}")
+else:
+    print("❌ GEMINI_API_KEY not found in environment")
+
 from lambda_function import (  # noqa: E402  (import after load_dotenv)
     analyze_video_with_gemini,
     validate_output_schema,

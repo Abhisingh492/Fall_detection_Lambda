@@ -8,28 +8,35 @@ from typing import Any, Dict, Optional
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from google.api_core import exceptions as gae_exceptions
-import google.generativeai as genai
+from google import genai
 
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
+_GEMINI_CLIENT: Optional[genai.Client] = None
+
 _S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
 _CLOUDWATCH_CLIENT = boto3.client("cloudwatch", region_name=os.environ.get("AWS_REGION"))
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-2.5-pro")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-3.5-flash-lite")
 OUTPUT_BUCKET = os.environ.get("OUTPUT_BUCKET")
 OUTPUT_PREFIX = os.environ.get("OUTPUT_PREFIX", "analysis/")
 GEMINI_MAX_ATTEMPTS = int(os.environ.get("GEMINI_MAX_ATTEMPTS", "3"))
 GEMINI_RETRY_BASE_DELAY = float(os.environ.get("GEMINI_RETRY_BASE_DELAY", "2.0"))
 METRICS_NAMESPACE = os.environ.get("METRICS_NAMESPACE", "FallDetection")
 PROVIDER_NAME = os.environ.get("PROVIDER_NAME", "gemini")
-_RETRYABLE_GEMINI_ERRORS = (
-    gae_exceptions.InternalServerError,
-    gae_exceptions.ServiceUnavailable,
-    gae_exceptions.DeadlineExceeded,
-)
+
+
+def _get_gemini_client() -> genai.Client:
+    """Lazy-initialise the Gemini client using the API key from the environment."""
+    global _GEMINI_CLIENT
+    if _GEMINI_CLIENT is None:
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY environment variable is required")
+        _GEMINI_CLIENT = genai.Client(api_key=api_key)
+    return _GEMINI_CLIENT
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -78,21 +85,16 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
     Uploads the video to Gemini, requests JSON response describing
     fall detection, and returns the parsed structure.
     """
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is required")
-
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(GEMINI_MODEL)
+    client = _get_gemini_client()
 
     logger.info("Uploading %s to Gemini file API", video_path)
-    uploaded_file = genai.upload_file(path=str(video_path))
+    uploaded_file = client.files.upload(file=str(video_path))
 
     latency_ms: Optional[float] = None
     token_count_total: Optional[int] = None
 
     try:
-        file_resource = wait_for_gemini_file(uploaded_file.name)
+        file_resource = wait_for_gemini_file(client, uploaded_file.name)
 
         prompt = (
             "You are an expert safety observer. Watch the provided video carefully. "
@@ -107,9 +109,12 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             "Do not include confidence or latency in the response and return only the JSON object."
         )
 
-        generation_parts: list[Any] = [file_resource, prompt]
+        generation_contents: list[Any] = [file_resource, prompt]
         try:
-            token_counter = model.count_tokens(generation_parts)
+            token_counter = client.models.count_tokens(
+                model=GEMINI_MODEL,
+                contents=generation_contents,
+            )
             token_count_total = getattr(token_counter, "total_tokens", None)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Gemini count_tokens failed: %s", exc)
@@ -117,15 +122,19 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
         logger.info("Requesting Gemini analysis with model=%s", GEMINI_MODEL)
         start_time = time.perf_counter()
         response = _call_gemini_with_retries(
-            model,
-            generation_parts,
+            client,
+            generation_contents,
         )
         latency_ms = (time.perf_counter() - start_time) * 1000.0
     finally:
         try:
-            genai.delete_file(uploaded_file.name)
+            client.files.delete(name=uploaded_file.name)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to delete Gemini file resource %s: %s", uploaded_file.name, exc)
+            logger.warning(
+                "Failed to delete Gemini file resource %s: %s",
+                uploaded_file.name,
+                exc,
+            )
 
     logger.debug("Gemini raw response: %s", response.text)
 
@@ -171,16 +180,21 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
 
     return result_payload
 
-def _call_gemini_with_retries(model: Any, parts: list[Any]) -> Any:
+def _call_gemini_with_retries(client: genai.Client, contents: list[Any]) -> Any:
     """
     Invokes Gemini generate_content with simple exponential backoff handling
     for transient server-side failures.
     """
+    from google.genai.errors import APIError, ServerError
+
+    _RETRYABLE_GEMINI_ERRORS = (APIError, ServerError)
+
     for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
         try:
-            return model.generate_content(
-                parts,
-                generation_config={
+            return client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config={
                     "temperature": 0,
                     "candidate_count": 1,
                     "response_mime_type": "application/json",
@@ -252,14 +266,20 @@ def upload_analysis_to_s3(payload: Dict[str, Any], bucket: str, key: str) -> Non
         raise
 
 
-def wait_for_gemini_file(file_name: str, *, timeout: int = 120, poll: float = 3.0) -> Any:
+def wait_for_gemini_file(
+    client: genai.Client,
+    file_name: str,
+    *,
+    timeout: int = 120,
+    poll: float = 3.0,
+) -> Any:
     """
     Polls Gemini until the uploaded file transitions to ACTIVE,
     returning the refreshed file resource.
     """
     deadline = time.time() + timeout
     while True:
-        current = genai.get_file(file_name)
+        current = client.files.get(name=file_name)
         state = getattr(current, "state", None)
         state_name = getattr(state, "name", None) if state else None
 
