@@ -15,8 +15,8 @@ import google.generativeai as genai
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_S3_CLIENT = boto3.client("s3")
-_CLOUDWATCH_CLIENT = boto3.client("cloudwatch")
+_S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
+_CLOUDWATCH_CLIENT = boto3.client("cloudwatch", region_name=os.environ.get("AWS_REGION"))
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-2.5-pro")
 OUTPUT_BUCKET = os.environ.get("OUTPUT_BUCKET")
