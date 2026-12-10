@@ -539,6 +539,20 @@ def upload_file(bucket: str, prefix: str, file) -> None:
         )
 
     except Exception as e:
+        error_response = e.response if hasattr(e, "response") else {}
+        logger.error(
+            "s3_upload_failed",
+            event={"streamlit_app", "s3", "error"},
+            details={
+                "bucket": bucket,
+                "object_key": object_key,
+                "size_bytes": file_size,
+                "error_code": getattr(e, "response", {}).get("Error", {}).get("Code", str(e)),
+                "error_message": str(e),
+                "error_response": error_response,
+            },
+            component="streamlit",
+        )
         # Fallback to upload_fileobj if put_object fails
         file.seek(0)
         extra_args = {"ContentType": file.type} if getattr(file, "type", None) else {}
@@ -653,13 +667,16 @@ def render_videos(bucket: str, objects: List[dict]) -> None:
                 url = create_presigned_url(bucket, key)
                 st.video(url)
             except (ClientError, BotoCoreError) as error:
+                error_response = error.response if hasattr(error, "response") else {}
                 logger.error(
                     "s3_presigned_url_failed",
                     event={"streamlit_app", "s3", "error"},
                     details={
                         "bucket": bucket,
                         "key": key,
-                        "error": str(error),
+                        "error_code": getattr(error, "response", {}).get("Error", {}).get("Code", str(error)),
+                        "error_message": str(error),
+                        "error_response": error_response,
                     },
                     component="streamlit",
                 )
@@ -693,13 +710,16 @@ def render_json_files(bucket: str, objects: List[dict]) -> None:
                     st.warning("File is not valid JSON. Showing raw content.")
                     st.code(json_text, language="json")
             except (ClientError, BotoCoreError) as error:
+                error_response = error.response if hasattr(error, "response") else {}
                 logger.error(
                     "s3_get_json_failed",
                     event={"streamlit_app", "s3", "error"},
                     details={
                         "bucket": bucket,
                         "key": key,
-                        "error": str(error),
+                        "error_code": getattr(error, "response", {}).get("Error", {}).get("Code", str(error)),
+                        "error_message": str(error),
+                        "error_response": error_response,
                     },
                     component="streamlit",
                 )
@@ -733,7 +753,11 @@ def main() -> None:
         logger.error(
             "auth_login_failed",
             event={"streamlit_app", "auth", "error"},
-            details={"username": "unknown", "reason": "invalid_credentials"},
+            details={
+                "username": name or "unknown",
+                "reason": "invalid_credentials",
+                "error_message": st.error("Invalid username or password. Please try again."),
+            },
             component="streamlit",
         )
         st.error("Invalid username or password. Please try again.")
@@ -773,13 +797,16 @@ def main() -> None:
     try:
         folders, objects = list_folder_contents(bucket, current_prefix)
     except (ClientError, BotoCoreError) as error:
+        error_response = error.response if hasattr(error, "response") else {}
         logger.error(
             "s3_list_contents_failed",
             event={"streamlit_app", "s3", "error"},
             details={
                 "bucket": bucket,
                 "prefix": current_prefix or "(root)",
-                "error": str(error),
+                "error_code": getattr(error, "response", {}).get("Error", {}).get("Code", str(error)),
+                "error_message": str(error),
+                "error_response": error_response,
             },
             component="streamlit",
         )

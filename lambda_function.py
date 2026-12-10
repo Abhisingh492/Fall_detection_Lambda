@@ -94,13 +94,16 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     try:
         _S3_CLIENT.download_file(bucket, key, str(download_path))
     except (ClientError, BotoCoreError) as exc:
-        logger.exception(
+        error_response = exc.response if hasattr(exc, "response") else {}
+        logger.error(
             "s3_download_failed",
             event={"lambda_handler", "s3_download", "error"},
             details={
                 "source_bucket": bucket,
                 "source_key": key,
-                "error": str(exc),
+                "error_code": getattr(exc, "response", {}).get("Error", {}).get("Code", str(exc)),
+                "error_message": str(exc),
+                "error_response": error_response,
             },
             component="lambda",
         )
@@ -185,7 +188,10 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             logger.warning(
                 "gemini_count_tokens_failed",
                 event={"analyze_video_with_gemini", "gemini_count_tokens", "warning"},
-                details={"error": str(exc)},
+                details={
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                },
                 component="lambda",
             )
 
@@ -195,6 +201,12 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             details={"model": GEMINI_MODEL},
             component="lambda",
         )
+        start_time = time.perf_counter()
+        response = _call_gemini_with_retries(
+            client,
+            generation_contents,
+        )
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
         start_time = time.perf_counter()
         response = _call_gemini_with_retries(
             client,
@@ -314,6 +326,9 @@ def _call_gemini_with_retries(client: genai.Client, contents: list[Any]) -> Any:
                         "attempt": attempt,
                         "max_attempts": GEMINI_MAX_ATTEMPTS,
                         "error": str(exc),
+                        "error_type": exc.__class__.__name__,
+                        "gemini_status_code": getattr(getattr(exc, "response", None), "status_code", None) if hasattr(exc, "response") else None,
+                        "gemini_error_message": getattr(getattr(exc, "response", None), "text", str(exc)) if hasattr(exc, "response") else str(exc),
                     },
                     component="lambda",
                 )
@@ -328,6 +343,8 @@ def _call_gemini_with_retries(client: genai.Client, contents: list[Any]) -> Any:
                     "max_attempts": GEMINI_MAX_ATTEMPTS,
                     "error": exc.__class__.__name__,
                     "retry_in_seconds": delay,
+                    "gemini_status_code": getattr(getattr(exc, "response", None), "status_code", None) if hasattr(exc, "response") else None,
+                    "gemini_error_message": getattr(getattr(exc, "response", None), "text", str(exc)) if hasattr(exc, "response") else str(exc),
                 },
                 component="lambda",
             )
