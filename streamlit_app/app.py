@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# Add repo root to path so logging_config (shared with Lambda) is importable
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import boto3
 import streamlit as st
