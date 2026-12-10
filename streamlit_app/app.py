@@ -206,6 +206,29 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         )
         return _convert_nested(parsed_file), None
 
+    # Try local secrets.toml file directly (for Streamlit run from repo root)
+    local_secrets_path = Path(__file__).parent / ".streamlit" / "secrets.toml"
+    if local_secrets_path.exists():
+        try:
+            with open(local_secrets_path, "r", encoding="utf-8") as f:
+                parsed_local = yaml.safe_load(f)
+            auth_section = parsed_local.get(AUTH_CONFIG_SECRETS_KEY)
+            if auth_section:
+                logger.info(
+                    "auth_config_loaded_from_local_secrets",
+                    event={"streamlit_app", "auth"},
+                    details={"path": str(local_secrets_path)},
+                    component="streamlit",
+                )
+                return _convert_nested(auth_section), None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "auth_config_local_secrets_read_failed",
+                event={"streamlit_app", "auth", "warning"},
+                details={"path": str(local_secrets_path), "error": str(exc)},
+                component="streamlit",
+            )
+
     # Fallback hardcoded config for AWS deployment
     fallback_config = {
         "credentials": {
