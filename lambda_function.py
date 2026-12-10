@@ -10,9 +10,10 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from google import genai
 
+from logging_config import configure_logging, get_logger
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+configure_logging(level=os.environ.get("LOG_LEVEL", "INFO"))
+logger = get_logger("fall_detection.lambda")
 
 _GEMINI_CLIENT: Optional[genai.Client] = None
 
@@ -46,24 +47,63 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     Downloads the video, invokes Gemini for fall detection,
     and uploads the structured JSON payload back to S3.
     """
-    logger.info("Received event: %s", json.dumps(event))
+    logger.info(
+        "lambda_invocation_started",
+        event={"lambda_handler"},
+        details={
+            "event_type": "s3_put_object",
+            "request_id": getattr(context, "aws_request_id", None),
+            "function_name": getattr(context, "function_name", None),
+        },
+        component="lambda",
+    )
 
     try:
         record = event["Records"][0]
         bucket = record["s3"]["bucket"]["name"]
         key = record["s3"]["object"]["key"]
     except (KeyError, IndexError) as exc:
-        logger.error("Malformed S3 event payload: %s", exc)
+        logger.error(
+            "malformed_s3_event",
+            event={"lambda_handler"},
+            details={"error": str(exc), "event": event},
+            component="lambda",
+        )
         raise
+
+    logger.info(
+        "s3_event_parsed",
+        event={"lambda_handler"},
+        details={"source_bucket": bucket, "source_key": key},
+        component="lambda",
+    )
 
     download_dir = Path(tempfile.gettempdir())
     download_path = download_dir / Path(key).name
-    logger.info("Downloading s3://%s/%s to %s", bucket, key, download_path)
+    logger.info(
+        "downloading_video_from_s3",
+        event={"lambda_handler", "s3_download"},
+        details={
+            "source_bucket": bucket,
+            "source_key": key,
+            "local_path": str(download_path),
+        },
+        component="lambda",
+    )
 
     try:
         _S3_CLIENT.download_file(bucket, key, str(download_path))
     except (ClientError, BotoCoreError) as exc:
-        logger.exception("Failed to download source object from S3")
+        logger.exception(
+            "s3_download_failed",
+            event={"lambda_handler", "s3_download", "error"},
+            details={
+                "source_bucket": bucket,
+                "source_key": key,
+                "error": str(exc),
+            },
+            component="lambda",
+        )
         raise
 
     try:
@@ -71,13 +111,33 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     finally:
         if download_path.exists():
             download_path.unlink(missing_ok=True)
+            logger.debug(
+                "temp_file_cleaned",
+                event={"lambda_handler", "cleanup"},
+                details={"temp_path": str(download_path)},
+                component="lambda",
+            )
 
     target_bucket = OUTPUT_BUCKET or bucket
     target_key = build_output_key(key)
     upload_analysis_to_s3(analysis, target_bucket, target_key)
 
-    logger.info("Analysis uploaded to s3://%s/%s", target_bucket, target_key)
-    return {"status": "ok", "result_location": f"s3://{target_bucket}/{target_key}"}
+    logger.info(
+        "analysis_uploaded_to_s3",
+        event={"lambda_handler", "s3_upload"},
+        details={
+            "target_bucket": target_bucket,
+            "target_key": target_key,
+            "fall_detected": analysis.get("fall"),
+            "fakefall": analysis.get("fakefall"),
+        },
+        component="lambda",
+    )
+
+    return {
+        "status": "ok",
+        "result_location": f"s3://{target_bucket}/{target_key}",
+    }
 
 
 def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
@@ -87,7 +147,12 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
     """
     client = _get_gemini_client()
 
-    logger.info("Uploading %s to Gemini file API", video_path)
+    logger.info(
+        "gemini_upload_started",
+        event={"analyze_video_with_gemini", "gemini_upload"},
+        details={"video_path": str(video_path), "model": GEMINI_MODEL},
+        component="lambda",
+    )
     uploaded_file = client.files.upload(file=str(video_path))
 
     latency_ms: Optional[float] = None
@@ -117,9 +182,19 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             )
             token_count_total = getattr(token_counter, "total_tokens", None)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Gemini count_tokens failed: %s", exc)
+            logger.warning(
+                "gemini_count_tokens_failed",
+                event={"analyze_video_with_gemini", "gemini_count_tokens", "warning"},
+                details={"error": str(exc)},
+                component="lambda",
+            )
 
-        logger.info("Requesting Gemini analysis with model=%s", GEMINI_MODEL)
+        logger.info(
+            "gemini_generate_content_started",
+            event={"analyze_video_with_gemini", "gemini_inference"},
+            details={"model": GEMINI_MODEL},
+            component="lambda",
+        )
         start_time = time.perf_counter()
         response = _call_gemini_with_retries(
             client,
@@ -131,17 +206,31 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             client.files.delete(name=uploaded_file.name)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Failed to delete Gemini file resource %s: %s",
-                uploaded_file.name,
-                exc,
+                "gemini_file_delete_failed",
+                event={"analyze_video_with_gemini", "gemini_cleanup", "warning"},
+                details={
+                    "file_name": uploaded_file.name,
+                    "error": str(exc),
+                },
+                component="lambda",
             )
 
-    logger.debug("Gemini raw response: %s", response.text)
+    logger.debug(
+        "gemini_raw_response",
+        event={"analyze_video_with_gemini", "gemini_inference"},
+        details={"raw_response": response.text[:500]},
+        component="lambda",
+    )
 
     try:
         parsed = json.loads(response.text)
     except json.JSONDecodeError as exc:
-        logger.error("Gemini response is not valid JSON: %s", exc)
+        logger.error(
+            "gemini_invalid_json_response",
+            event={"analyze_video_with_gemini", "gemini_inference", "error"},
+            details={"error": str(exc), "raw_response": response.text[:500]},
+            component="lambda",
+        )
         raise
 
     usage_metadata = getattr(response, "usage_metadata", None)
@@ -166,6 +255,22 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
         "latency": latency_value,
         "description": parsed["description"].strip(),
     }
+
+    logger.info(
+        "gemini_analysis_completed",
+        event={"analyze_video_with_gemini", "gemini_inference"},
+        details={
+            "fall_detected": fall_detected,
+            "fakefall": bool(parsed["fakefall"]),
+            "objects_present": parsed["objects_present"].strip(),
+            "timestamp": parsed["Timestamp"],
+            "latency_ms": latency_value,
+            "prompt_tokens": prompt_tokens,
+            "response_tokens": response_tokens,
+            "total_tokens": total_tokens,
+        },
+        component="lambda",
+    )
 
     publish_provider_metrics(
         provider=PROVIDER_NAME,
@@ -203,19 +308,28 @@ def _call_gemini_with_retries(client: genai.Client, contents: list[Any]) -> Any:
         except _RETRYABLE_GEMINI_ERRORS as exc:
             if attempt == GEMINI_MAX_ATTEMPTS:
                 logger.error(
-                    "Gemini generate_content failed after %s attempts: %s",
-                    attempt,
-                    exc,
+                    "gemini_generate_content_failed_after_retries",
+                    event={"analyze_video_with_gemini", "gemini_inference", "error"},
+                    details={
+                        "attempt": attempt,
+                        "max_attempts": GEMINI_MAX_ATTEMPTS,
+                        "error": str(exc),
+                    },
+                    component="lambda",
                 )
                 raise
 
             delay = GEMINI_RETRY_BASE_DELAY * (2 ** (attempt - 1))
             logger.warning(
-                "Gemini generate_content attempt %s/%s failed with %s; retrying in %.1f seconds",
-                attempt,
-                GEMINI_MAX_ATTEMPTS,
-                exc.__class__.__name__,
-                delay,
+                "gemini_generate_content_retry",
+                event={"analyze_video_with_gemini", "gemini_inference", "warning"},
+                details={
+                    "attempt": attempt,
+                    "max_attempts": GEMINI_MAX_ATTEMPTS,
+                    "error": exc.__class__.__name__,
+                    "retry_in_seconds": delay,
+                },
+                component="lambda",
             )
             time.sleep(delay)
 
@@ -262,7 +376,16 @@ def upload_analysis_to_s3(payload: Dict[str, Any], bucket: str, key: str) -> Non
             ContentType="application/json",
         )
     except (ClientError, BotoCoreError) as exc:
-        logger.exception("Failed to upload analysis to s3://%s/%s", bucket, key)
+        logger.exception(
+            "s3_upload_analysis_failed",
+            event={"lambda_handler", "s3_upload", "error"},
+            details={
+                "bucket": bucket,
+                "key": key,
+                "error": str(exc),
+            },
+            component="lambda",
+        )
         raise
 
 
@@ -291,7 +414,15 @@ def wait_for_gemini_file(
         if time.time() >= deadline:
             raise TimeoutError(f"Gemini file {file_name} did not become ACTIVE within {timeout} seconds")
 
-        logger.info("Waiting for Gemini file %s to become ACTIVE (current state: %s)", file_name, state_name)
+        logger.info(
+            "gemini_file_waiting",
+            event={"analyze_video_with_gemini", "gemini_upload"},
+            details={
+                "file_name": file_name,
+                "current_state": state_name,
+            },
+            component="lambda",
+        )
         time.sleep(poll)
 
 def publish_provider_metrics(
@@ -381,4 +512,9 @@ def publish_provider_metrics(
             MetricData=metric_data,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to publish metrics to CloudWatch: %s", exc)
+        logger.warning(
+            "cloudwatch_metrics_publish_failed",
+            event={"lambda_handler", "cloudwatch_metrics", "warning"},
+            details={"error": str(exc)},
+            component="lambda",
+        )

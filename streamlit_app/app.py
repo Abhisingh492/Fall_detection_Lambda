@@ -1,9 +1,13 @@
 """Streamlit dashboard for browsing videos and analysis data stored in S3."""
 
+from __future__ import annotations
+
 import json
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
@@ -11,6 +15,15 @@ import streamlit as st
 import streamlit_authenticator as stauth
 import yaml
 from botocore.exceptions import BotoCoreError, ClientError
+from dotenv import load_dotenv
+
+from logging_config import configure_logging, get_logger
+
+configure_logging(level=os.environ.get("LOG_LEVEL", "INFO"))
+logger = get_logger("fall_detection.streamlit")
+
+# Load .env from repo root (one directory up from streamlit_app/)
+load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env")
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
 DEFAULT_BUCKET = os.environ.get("VIDEO_BUCKET_NAME", "")
@@ -32,6 +45,12 @@ def rerun_app() -> None:
 
 def initialize_page() -> None:
     """Configure the Streamlit page and seed session state."""
+    logger.info(
+        "streamlit_app_started",
+        event={"streamlit_app", "startup"},
+        details={"version": APP_VERSION},
+        component="streamlit",
+    )
     st.set_page_config(
         page_title="Video Analysis Dashboard",
         page_icon=":film_projector:",
@@ -109,6 +128,12 @@ def _convert_nested(value: Any) -> Any:
 
 def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Load the authentication configuration from secrets or environment variables."""
+    logger.info(
+        "auth_config_loading",
+        event={"streamlit_app", "auth"},
+        details={"source": "secrets_or_env"},
+        component="streamlit",
+    )
     # Check if we're in AWS environment first to avoid secrets warning
     is_aws_environment = (
         os.environ.get('AWS_EXECUTION_ENV') or 
@@ -133,7 +158,19 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         try:
             parsed_env = yaml.safe_load(env_config)
         except yaml.YAMLError as error:
+            logger.error(
+                "auth_config_invalid_yaml_env",
+                event={"streamlit_app", "auth", "error"},
+                details={"error": str(error)},
+                component="streamlit",
+            )
             return None, f"Invalid YAML provided via {AUTH_CONFIG_ENV_VAR}: {error}"
+        logger.info(
+            "auth_config_loaded_from_env",
+            event={"streamlit_app", "auth"},
+            details={"source": AUTH_CONFIG_ENV_VAR},
+            component="streamlit",
+        )
         return _convert_nested(parsed_env), None
 
     config_path = os.environ.get(AUTH_CONFIG_PATH_ENV_VAR)
@@ -142,9 +179,27 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             with open(config_path, "r", encoding="utf-8") as config_file:
                 parsed_file = yaml.safe_load(config_file)
         except FileNotFoundError:
+            logger.error(
+                "auth_config_file_not_found",
+                event={"streamlit_app", "auth", "error"},
+                details={"path": config_path},
+                component="streamlit",
+            )
             return None, f"No authentication config found at '{config_path}'."
         except yaml.YAMLError as error:
+            logger.error(
+                "auth_config_invalid_yaml_file",
+                event={"streamlit_app", "auth", "error"},
+                details={"path": config_path, "error": str(error)},
+                component="streamlit",
+            )
             return None, f"Invalid YAML in authentication config '{config_path}': {error}"
+        logger.info(
+            "auth_config_loaded_from_file",
+            event={"streamlit_app", "auth"},
+            details={"path": config_path},
+            component="streamlit",
+        )
         return _convert_nested(parsed_file), None
 
     # Fallback hardcoded config for AWS deployment
@@ -158,6 +213,12 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             "expiry_days": 7
         }
     }
+    logger.warning(
+        "auth_config_using_fallback",
+        event={"streamlit_app", "auth", "warning"},
+        details={"source": "fallback_empty_credentials"},
+        component="streamlit",
+    )
     return fallback_config, None
 
 
@@ -197,12 +258,29 @@ def validate_auth_config(config: Dict[str, Any]) -> Dict[str, Any]:
 
 def initialize_authenticator() -> stauth.Authenticate:
     """Initialise and return the Streamlit Authenticator instance."""
+    logger.info(
+        "auth_initializer_started",
+        event={"streamlit_app", "auth"},
+        component="streamlit",
+    )
     config, load_error = load_auth_config()
     if load_error:
+        logger.error(
+            "auth_config_load_error",
+            event={"streamlit_app", "auth", "error"},
+            details={"error": load_error},
+            component="streamlit",
+        )
         st.error(f"Authentication configuration error: {load_error}")
         st.stop()
 
     if not config:
+        logger.error(
+            "auth_config_not_configured",
+            event={"streamlit_app", "auth", "error"},
+            details={"error": "Authentication is not configured"},
+            component="streamlit",
+        )
         st.error(
             "Authentication is not configured. "
             "Populate the 'auth' section in Streamlit secrets or provide YAML via "
@@ -213,9 +291,24 @@ def initialize_authenticator() -> stauth.Authenticate:
     try:
         validated_config = validate_auth_config(config)
     except ValueError as error:
+        logger.error(
+            "auth_config_validation_error",
+            event={"streamlit_app", "auth", "error"},
+            details={"error": str(error)},
+            component="streamlit",
+        )
         st.error(f"Authentication configuration error: {error}")
         st.stop()
 
+    logger.info(
+        "auth_initializer_completed",
+        event={"streamlit_app", "auth"},
+        details={
+            "has_credentials": bool(validated_config.get("credentials", {}).get("usernames")),
+            "cookie_name": validated_config.get("cookie", {}).get("name"),
+        },
+        component="streamlit",
+    )
     return stauth.Authenticate(
         validated_config["credentials"],
         validated_config["cookie"]["name"],
@@ -233,7 +326,14 @@ def get_s3_client():
 
 def get_bucket_name() -> str:
     """Return the target bucket name from environment configuration."""
-    return os.environ.get("VIDEO_BUCKET_NAME", DEFAULT_BUCKET)
+    bucket = os.environ.get("VIDEO_BUCKET_NAME", DEFAULT_BUCKET)
+    logger.info(
+        "bucket_name_resolved",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket or "(empty)"},
+        component="streamlit",
+    )
+    return bucket
 
 
 def normalize_prefix(prefix: str) -> str:
@@ -287,6 +387,12 @@ def list_folder_contents(
     bucket: str, prefix: str
 ) -> Tuple[List[str], List[dict]]:
     """List subfolders and immediate objects under the provided prefix."""
+    logger.info(
+        "s3_list_folder_started",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket, "prefix": prefix or "(root)"},
+        component="streamlit",
+    )
     s3 = get_s3_client()
     folders = set()
     objects: List[dict] = []
@@ -310,57 +416,117 @@ def list_folder_contents(
 
     sorted_folders = sorted(folders)
     sorted_objects = sorted(objects, key=lambda item: item["Key"])
+    logger.info(
+        "s3_list_folder_completed",
+        event={"streamlit_app", "s3"},
+        details={
+            "bucket": bucket,
+            "prefix": prefix or "(root)",
+            "folder_count": len(sorted_folders),
+            "object_count": len(sorted_objects),
+        },
+        component="streamlit",
+    )
     return sorted_folders, sorted_objects
 
 
 @st.cache_data(show_spinner=False)
 def get_json_object(bucket: str, key: str, last_modified: str) -> str:
     """Fetch JSON file content from S3 and cache it by last-modified timestamp."""
+    logger.info(
+        "s3_get_json_started",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket, "key": key},
+        component="streamlit",
+    )
     s3 = get_s3_client()
     response = s3.get_object(Bucket=bucket, Key=key)
-    return response["Body"].read().decode("utf-8")
+    content = response["Body"].read().decode("utf-8")
+    logger.info(
+        "s3_get_json_completed",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket, "key": key, "size_bytes": len(content)},
+        component="streamlit",
+    )
+    return content
 
 
 def create_presigned_url(bucket: str, key: str) -> str:
     """Generate a time-limited URL for private objects."""
+    logger.info(
+        "s3_presigned_url_started",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket, "key": key},
+        component="streamlit",
+    )
     s3 = get_s3_client()
-    return s3.generate_presigned_url(
+    url = s3.generate_presigned_url(
         "get_object",
         Params={"Bucket": bucket, "Key": key},
         ExpiresIn=PRESIGNED_EXPIRATION_SECONDS,
     )
+    logger.info(
+        "s3_presigned_url_completed",
+        event={"streamlit_app", "s3"},
+        details={"bucket": bucket, "key": key, "expires_in": PRESIGNED_EXPIRATION_SECONDS},
+        component="streamlit",
+    )
+    return url
 
 
 def upload_file(bucket: str, prefix: str, file) -> None:
     """Upload a file object into the S3 bucket under the provided prefix using chunked approach."""
     s3 = get_s3_client()
     object_key = f"{prefix}{file.name}"
-    
+    file_size = getattr(file, "size", 0)
+
+    logger.info(
+        "s3_upload_started",
+        event={"streamlit_app", "s3"},
+        details={
+            "bucket": bucket,
+            "object_key": object_key,
+            "size_bytes": file_size,
+        },
+        component="streamlit",
+    )
+
     try:
         # Reset file pointer to beginning
         file.seek(0)
-        
+
         # Read file content in chunks to avoid memory issues
         file_content = file.read()
         file.seek(0)  # Reset for potential retry
-        
+
         # Use put_object with binary content to avoid proxy issues
         extra_args = {}
         if hasattr(file, "type") and file.type:
             extra_args["ContentType"] = file.type
-        
+
         s3.put_object(
             Bucket=bucket,
             Key=object_key,
             Body=file_content,
             **extra_args
         )
-        
+
     except Exception as e:
         # Fallback to upload_fileobj if put_object fails
         file.seek(0)
         extra_args = {"ContentType": file.type} if getattr(file, "type", None) else {}
         s3.upload_fileobj(file, bucket, object_key, ExtraArgs=extra_args)
+
+    logger.info(
+        "s3_upload_completed",
+        event={"streamlit_app", "s3"},
+        details={
+            "bucket": bucket,
+            "object_key": object_key,
+            "size_bytes": file_size,
+        },
+        component="streamlit",
+    )
 
 
 def render_sidebar(
@@ -460,6 +626,16 @@ def render_videos(bucket: str, objects: List[dict]) -> None:
                 url = create_presigned_url(bucket, key)
                 st.video(url)
             except (ClientError, BotoCoreError) as error:
+                logger.error(
+                    "s3_presigned_url_failed",
+                    event={"streamlit_app", "s3", "error"},
+                    details={
+                        "bucket": bucket,
+                        "key": key,
+                        "error": str(error),
+                    },
+                    component="streamlit",
+                )
                 st.error(f"Unable to generate video URL: {error}")
 
 
@@ -490,6 +666,16 @@ def render_json_files(bucket: str, objects: List[dict]) -> None:
                     st.warning("File is not valid JSON. Showing raw content.")
                     st.code(json_text, language="json")
             except (ClientError, BotoCoreError) as error:
+                logger.error(
+                    "s3_get_json_failed",
+                    event={"streamlit_app", "s3", "error"},
+                    details={
+                        "bucket": bucket,
+                        "key": key,
+                        "error": str(error),
+                    },
+                    component="streamlit",
+                )
                 st.error(f"Unable to load JSON file: {error}")
 
 
@@ -517,11 +703,30 @@ def main() -> None:
         name, authentication_status, _ = login_result
 
     if authentication_status is False:
+        logger.error(
+            "auth_login_failed",
+            event={"streamlit_app", "auth", "error"},
+            details={"username": "unknown", "reason": "invalid_credentials"},
+            component="streamlit",
+        )
         st.error("Invalid username or password. Please try again.")
         st.stop()
     if authentication_status is None:
+        logger.info(
+            "auth_login_pending",
+            event={"streamlit_app", "auth"},
+            details={"username": "unknown"},
+            component="streamlit",
+        )
         st.info("Please log in to continue.")
         st.stop()
+
+    logger.info(
+        "auth_login_success",
+        event={"streamlit_app", "auth"},
+        details={"username": name},
+        component="streamlit",
+    )
 
     bucket = get_bucket_name()
 
@@ -541,6 +746,16 @@ def main() -> None:
     try:
         folders, objects = list_folder_contents(bucket, current_prefix)
     except (ClientError, BotoCoreError) as error:
+        logger.error(
+            "s3_list_contents_failed",
+            event={"streamlit_app", "s3", "error"},
+            details={
+                "bucket": bucket,
+                "prefix": current_prefix or "(root)",
+                "error": str(error),
+            },
+            component="streamlit",
+        )
         st.error(f"Unable to list S3 contents: {error}")
         return
 
