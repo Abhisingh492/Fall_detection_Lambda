@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -23,11 +24,10 @@ from dotenv import load_dotenv
 
 from logging_config import configure_logging, get_logger
 
+# Load .env before configuring the logger so local LOG_LEVEL is honored.
+load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env")
 configure_logging(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = get_logger("fall_detection.streamlit")
-
-# Load .env from repo root (one directory up from streamlit_app/)
-load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env")
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
 DEFAULT_BUCKET = os.environ.get("VIDEO_BUCKET_NAME", "")
@@ -141,7 +141,7 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     # Check if we're in AWS environment first to avoid secrets warning
     is_aws_environment = (
         os.environ.get('AWS_EXECUTION_ENV') or 
-        os.environ.get('AWS_REGION') or
+        os.environ.get('AWS_LAMBDA_FUNCTION_NAME') or
         os.path.exists('/var/app/current') or  # AWS Elastic Beanstalk path
         os.path.exists('/home/webapp')  # AWS path indicator
     )
@@ -151,10 +151,23 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         try:
             secrets_config = st.secrets.get(AUTH_CONFIG_SECRETS_KEY) if hasattr(st, "secrets") else None
             if secrets_config:
-                return _convert_nested(secrets_config), None
-        except Exception:
-            # Secrets may not be available
-            pass
+                auth_config = _convert_nested(secrets_config)
+                usernames = (auth_config.get("credentials") or {}).get("usernames") or {}
+                logger.info(
+                    "auth_config_loaded_from_streamlit_secrets",
+                    event="auth.config",
+                    details={"user_count": len(usernames)},
+                    component="streamlit",
+                )
+                return auth_config, None
+        except Exception as exc:  # noqa: BLE001
+            # Streamlit raises when secrets.toml is absent; preserve the reason in logs.
+            logger.warning(
+                "auth_streamlit_secrets_unavailable",
+                event="auth.config",
+                details={"error_type": type(exc).__name__, "error": str(exc)},
+                component="streamlit",
+            )
 
     # Try environment variables
     env_config = os.environ.get(AUTH_CONFIG_ENV_VAR)
@@ -206,18 +219,20 @@ def load_auth_config() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         )
         return _convert_nested(parsed_file), None
 
-    # Try local secrets.toml file directly (for Streamlit run from repo root)
+    # Try local secrets.toml directly when Streamlit's working directory differs
+    # from this app directory. This file is TOML, not YAML.
     local_secrets_path = Path(__file__).parent / ".streamlit" / "secrets.toml"
     if local_secrets_path.exists():
         try:
-            with open(local_secrets_path, "r", encoding="utf-8") as f:
-                parsed_local = yaml.safe_load(f)
+            with open(local_secrets_path, "rb") as f:
+                parsed_local = tomllib.load(f)
             auth_section = parsed_local.get(AUTH_CONFIG_SECRETS_KEY)
             if auth_section:
+                usernames = (auth_section.get("credentials") or {}).get("usernames") or {}
                 logger.info(
                     "auth_config_loaded_from_local_secrets",
                     event={"streamlit_app", "auth"},
-                    details={"path": str(local_secrets_path)},
+                    details={"path": str(local_secrets_path), "user_count": len(usernames)},
                     component="streamlit",
                 )
                 return _convert_nested(auth_section), None
@@ -336,13 +351,22 @@ def initialize_authenticator() -> stauth.Authenticate:
         },
         component="streamlit",
     )
-    return stauth.Authenticate(
-        validated_config["credentials"],
-        validated_config["cookie"]["name"],
-        validated_config["cookie"]["key"],
-        validated_config["cookie"]["expiry_days"],
-        validated_config.get("preauthorized"),
-    )
+    try:
+        return stauth.Authenticate(
+            validated_config["credentials"],
+            validated_config["cookie"]["name"],
+            validated_config["cookie"]["key"],
+            validated_config["cookie"]["expiry_days"],
+            validated_config.get("preauthorized"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "authenticator_initialization_failed",
+            event="auth.error",
+            details={"error_type": type(exc).__name__, "error": str(exc)},
+            component="streamlit",
+        )
+        raise
 
 
 @st.cache_resource(show_spinner=False)
@@ -602,6 +626,9 @@ def render_sidebar(
 def render_upload_section(bucket: str, current_prefix: str) -> None:
     """Display the upload form for supported video files."""
     with st.expander("Upload Video", expanded=True):
+        upload_message = st.session_state.pop("upload_success_message", None)
+        if upload_message:
+            st.success(upload_message)
         st.write("Upload MP4, MOV, or AVI files directly into the selected folder.")
         st.info("📁 Recommended: Files under 25MB for optimal performance.")
         with st.form("upload_form", clear_on_submit=True):
@@ -629,7 +656,10 @@ def render_upload_section(bucket: str, current_prefix: str) -> None:
                     try:
                         with st.spinner("Uploading..."):
                             upload_file(bucket, current_prefix, uploaded_file)
-                        st.success(f"✅ Uploaded `{uploaded_file.name}` successfully.")
+                        st.session_state["upload_success_message"] = (
+                            f"Uploaded `{uploaded_file.name}` to S3. "
+                            "Analysis runs separately; refresh the analysis folder to see the result."
+                        )
                         st.session_state["refresh_counter"] += 1
                         rerun_app()
                     except (ClientError, BotoCoreError) as error:
@@ -740,7 +770,25 @@ def main() -> None:
     authenticator = initialize_authenticator()
     
     # Handle the login result properly for the current API version
-    login_result = authenticator.login(location='main')
+    try:
+        login_result = authenticator.login(location="main")
+    except Exception as exc:  # noqa: BLE001
+        response = getattr(exc, "response", None)
+        response_body = getattr(response, "text", None) or getattr(response, "content", None)
+        logger.exception(
+            "auth_login_exception",
+            event="auth.error",
+            details={
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "response_status": getattr(response, "status_code", None),
+                "response_body": response_body,
+                "session_state_keys": sorted(str(key) for key in st.session_state.keys()),
+            },
+            component="streamlit",
+        )
+        st.error("Login could not be completed. Check the server logs for the error details.")
+        st.stop()
     if login_result is None:
         # For newer versions, check session state instead
         name = st.session_state.get("name")
@@ -750,13 +798,13 @@ def main() -> None:
         name, authentication_status, _ = login_result
 
     if authentication_status is False:
-        logger.error(
+        logger.warning(
             "auth_login_failed",
-            event={"streamlit_app", "auth", "error"},
+            event="auth.login",
             details={
-                "username": name or "unknown",
+                "username_present": bool(st.session_state.get("username")),
                 "reason": "invalid_credentials",
-                "error_message": st.error("Invalid username or password. Please try again."),
+                "authentication_status": authentication_status,
             },
             component="streamlit",
         )

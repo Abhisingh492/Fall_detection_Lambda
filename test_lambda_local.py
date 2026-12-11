@@ -88,8 +88,12 @@ def main(argv: list[str] | None = None) -> int:
         print("   Edit .env with your Google AI Studio API key and re-run.")
         return 1
 
+    if not os.environ.get("GEMINI_MODEL", "").strip():
+        print("❌ GEMINI_MODEL is not set in .env or the environment.")
+        return 1
+
     print("✅ Environment loaded from .env")
-    print(f"   GEMINI_MODEL     = {os.environ.get('GEMINI_MODEL', 'models/gemini-2.5-pro')}")
+    print(f"   GEMINI_MODEL     = {os.environ.get('GEMINI_MODEL')}")
     print(f"   OUTPUT_BUCKET    = {os.environ.get('OUTPUT_BUCKET', '(same as input)')}")
     print(f"   OUTPUT_PREFIX    = {os.environ.get('OUTPUT_PREFIX', 'analysis/')}")
 

@@ -5,6 +5,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import unquote_plus
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -20,7 +21,7 @@ _GEMINI_CLIENT: Optional[genai.Client] = None
 _S3_CLIENT = boto3.client("s3", region_name=os.environ.get("AWS_REGION"))
 _CLOUDWATCH_CLIENT = boto3.client("cloudwatch", region_name=os.environ.get("AWS_REGION"))
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-3.5-flash-lite")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 OUTPUT_BUCKET = os.environ.get("OUTPUT_BUCKET")
 OUTPUT_PREFIX = os.environ.get("OUTPUT_PREFIX", "analysis/")
 GEMINI_MAX_ATTEMPTS = int(os.environ.get("GEMINI_MAX_ATTEMPTS", "3"))
@@ -61,7 +62,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     try:
         record = event["Records"][0]
         bucket = record["s3"]["bucket"]["name"]
-        key = record["s3"]["object"]["key"]
+        key = unquote_plus(record["s3"]["object"]["key"])
     except (KeyError, IndexError) as exc:
         logger.error(
             "malformed_s3_event",
@@ -148,6 +149,8 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
     Uploads the video to Gemini, requests JSON response describing
     fall detection, and returns the parsed structure.
     """
+    if not GEMINI_MODEL:
+        raise RuntimeError("GEMINI_MODEL environment variable is required")
     client = _get_gemini_client()
 
     logger.info(
@@ -201,12 +204,6 @@ def analyze_video_with_gemini(video_path: Path) -> Dict[str, Any]:
             details={"model": GEMINI_MODEL},
             component="lambda",
         )
-        start_time = time.perf_counter()
-        response = _call_gemini_with_retries(
-            client,
-            generation_contents,
-        )
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
         start_time = time.perf_counter()
         response = _call_gemini_with_retries(
             client,

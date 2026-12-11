@@ -15,9 +15,26 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+
+
+_SENSITIVE_KEY = re.compile(r"password|passwd|secret|token|authorization|cookie|api.?key|credential", re.I)
+
+
+def redact_sensitive(value: Any, key: str = "") -> Any:
+    """Return JSON-safe data with common credentials and session secrets removed."""
+    if _SENSITIVE_KEY.search(key):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {str(k): redact_sensitive(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [redact_sensitive(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 class StructuredFormatter(logging.Formatter):
@@ -31,17 +48,18 @@ class StructuredFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
 
-        if hasattr(record, "event"):
-            log_entry["event"] = record.event
+        if getattr(record, "event", None) is not None:
+            event = record.event
+            log_entry["event"] = sorted(event) if isinstance(event, (set, frozenset)) else event
         if hasattr(record, "details"):
-            log_entry["details"] = record.details
+            log_entry["details"] = redact_sensitive(record.details)
         if hasattr(record, "component"):
             log_entry["component"] = record.component
 
         if record.exc_info:
             log_entry["exception"] = self.formatException(record.exc_info)
 
-        return json.dumps(log_entry, ensure_ascii=False, default=str)
+        return json.dumps(redact_sensitive(log_entry), ensure_ascii=False, default=str)
 
 
 class StructuredLogRecord(logging.LogRecord):
@@ -69,8 +87,8 @@ class StructuredLogger(logging.Logger):
         func: Optional[str] = None,
         extra: Optional[Dict[str, Any]] = None,
         sinfo: Optional[str] = None,
-    ) -> StructuredLogRecord:
-        return StructuredLogRecord(
+    ) -> logging.LogRecord:
+        return super().makeRecord(
             name, level, fn, lno, msg, args, exc_info, func=func, extra=extra, sinfo=sinfo
         )
 

@@ -1,301 +1,111 @@
-# Fall Detection Lambda — Execution Plan
+# Fall Detection — Execution Plan
 
-**Project:** Fall_detection_Lambda  
-**Branch:** `dev` (working), `main` (untouched)  
-**Mode:** Local-first → AWS Free Tier deployment → GitHub push  
-**Model:** Gemini only (comparison scope dropped per agreement)  
-**Budget:** 100% AWS Free Tier — no CodeBuild, no CI/CD  
+**Last updated:** 12 December 2026
+**Goal:** Run the Streamlit dashboard locally, process uploaded videos with the existing AWS Lambda and Gemini, and document the project in a personal repository.
+**Scope:** Personal local dashboard; no public website or dashboard hosting. The S3 bucket and Lambda remain on AWS. Gemini only; manual Lambda deployment, with no CodeBuild or CI/CD. Keep `main` untouched until the work is ready for review.
 
-## Repo Status (Baseline)
+## Architecture and current position
 
-| Item | Value |
-|------|-------|
-| Git remote | `git@github.com:Abhisingh492/Fall_detection_Lambda.git` |
-| Active branch | `dev` |
-| Protected branch | `main` (do not touch until final) |
-| Current commit | `0f4eb68` — "updated output response" |
-| Working tree | Clean (before this plan execution) |
+`Local Streamlit → S3 video → S3 event → AWS Lambda → Gemini → S3 analysis JSON → Streamlit`
 
-## Overall Architecture (Simplified — Gemini Only)
+- The local dashboard login works. Existing S3 videos and analysis JSON are visible.
+- A dashboard upload was observed in S3 and appeared in the dashboard after a restart. The UI appeared to keep processing; investigate its refresh and feedback separately.
+- The current Lambda was deployed with `google-genai`. Two new dashboard uploads produced accurate analysis JSON and one invocation each, as reported by the user.
+- Lambda runs Python 3.13 on x86_64 with 256 MB memory and a 300-second timeout. A sample run used 169 MB. S3 triggers are filtered by supported video suffixes so analysis JSON does not trigger another invocation.
+- Local Gemini analysis was previously exercised with a sample video, according to the user. The current code and full set of Phase 1 checks remain to be verified.
+- The structured record creation was corrected after logs showed `details: null`; Lambda info and debug logs were observed without errors. Verify structured details and duplicate handling across both applications.
+- Local AWS CLI login was configured, and the project requirements were updated for the CLI login credential provider. Set up a dedicated, least-privilege development identity with temporary credentials and MFA; reserve root for account setup and recovery.
 
-```
-User uploads video → Streamlit UI → S3 Bucket → S3 Event Trigger → AWS Lambda → Gemini API → Analysis JSON → S3 → Streamlit Dashboard displays result
-```
+Statuses below reflect reported observations, not a fresh audit of AWS resources.
 
-## Phase 0: Environment & Credentials Setup
+## Phase 0 — Local environment and account safety
 
-**Objective:** Prepare local dev environment and secure personal credentials before any code changes.
+- [x] Local virtual environment and AWS CLI used to access S3.
+- [ ] Confirm Python 3.11+ and install root `requirements.txt` in the virtual environment.
+- [ ] Confirm local `.env` and Streamlit secrets are excluded from Git. Never print credentials or include them in a deployment archive.
+- [ ] Set up a dedicated development identity with temporary credentials, MFA, and access limited to this project. Give the Lambda its own execution role.
+- [ ] Review AWS billing, Free Tier eligibility, credits and current usage. Configure a budget alert; alerts do not impose a spending limit. Review Gemini usage and pricing separately.
 
-### Tasks
-1. Fork/Clone the repo to your local machine on the `dev` branch.
-2. Create `.env.example` with placeholder variables (no real secrets):
-   - `GEMINI_API_KEY=your_google_ai_studio_key`
-   - `AWS_REGION=us-east-1`
-   - `S3_BUCKET_NAME=your-fall-detection-bucket`
-   - `OUTPUT_BUCKET=` (optional, same as input)
-   - `STREAMLIT_AUTH_CONFIG` (YAML string or path)
-3. Create `.env` (local only, never commit) with your actual values.
-4. Update `.gitignore` to exclude: `.env`, `.streamlit/secrets.toml`, `__pycache__/`, `build/`, `*.zip`, `unzipped_package/`, `.venv/`
-5. Install Python 3.11+ and create a virtual environment.
-6. Install dependencies: `boto3`, `google-generativeai`, `streamlit`, `streamlit-authenticator`, `PyYAML`.
+Exit: local dependencies and credentials work; account access and cost monitoring are understood.
 
-### Manual Testing (Phase 0)
-- [ ] `python --version` returns 3.11+
-- [ ] `pip install -r requirements.txt` succeeds without errors
-- [ ] `.env` loads correctly (test with a simple Python print)
+## Phase 1 — Verify local Gemini analysis
 
-### Exit Criteria (Phase 0)
-- Local environment runs Python 3.11+ + all packages
-- `.env.example` exists with no real secrets
+The harness calls `analyze_video_with_gemini` directly; it does not simulate the S3 event or write the resulting JSON to S3. Without a video path it runs only a dry run.
 
-## Phase 1: Lambda Logic — Local Unit Testing (Gemini Only)
+- [ ] Run `python test_lambda_local.py path/to/video.mp4` with a short sample and the intended local Gemini key and model.
+- [ ] Check the returned JSON contains `Timestamp`, `fall`, `fakefall`, `objects_present` and `description` with appropriate types and plausible values.
+- [ ] Check a no-fall sample and a safely staged fall; record expected limitations of model judgments.
+- [ ] Check understandable errors for a missing file and invalid Gemini key, and confirm uploaded Gemini files are cleaned up.
+- [ ] Review the local harness's assumption that `fall` and `fakefall` cannot both be true against the intended meaning of a staged fall.
 
-**Objective:** Validate the core fall-detection Lambda logic locally with your Gemini API key, before touching AWS.
+Exit: the current local code produces valid, useful output for a sample and failures can be diagnosed.
 
-### Tasks
-1. Copy `lambda_function.py` to a local test script (e.g., `test_lambda_local.py`).
-2. Replace hardcoded env reads with `os.environ.get(...)` or `python-dotenv` loading from `.env`.
-3. Create a small test video file (MP4, under 25MB) — record a short clip or use a sample.
-4. Write a local test harness that:
-   - Calls `analyze_video_with_gemini(video_path)` directly
-   - Prints the parsed JSON result
-   - Validates the output schema (`Timestamp`, `fall`, `fakefall`, `objects_present`, `description`)
-5. Remove model comparison code (confirm only Gemini remains).
-6. Remove org-specific hardcoded values (bucket names, etc. — make them env vars).
+## Phase 2 — Local dashboard and logging
 
-### Manual Testing (Phase 1)
-- [ ] Run `python test_lambda_local.py` with your test video
-- [ ] Gemini API returns valid JSON with all required keys
-- [ ] `fall` boolean is correct for your test video (fall vs no-fall)
-- [ ] `fakefall` is correctly `false` for real falls
-- [ ] `description` is 2-3 sentences
-- [ ] Temp file is cleaned up after execution
-- [ ] Error handling: invalid API key → clear error message; missing file → clear error
+- [x] Login succeeds; existing videos and JSON are visible.
+- [x] A video uploaded from the dashboard appeared in S3 and in the dashboard after restart.
+- [x] Show a durable upload success message after refresh; the user confirmed the analysis appeared in the folder.
+- [ ] Fix structured logging so events, details and exception tracebacks are emitted once and promptly; verify both Lambda and Streamlit. Redact credentials, cookies, tokens and secrets. Avoid logging video bytes or sensitive authentication bodies.
+- [ ] Check folder navigation, video preview, JSON display and the over-25 MB warning. Confirm `VIDEO_BUCKET_NAME` selects the intended bucket.
 
-### Exit Criteria (Phase 1)
-- Lambda logic processes a local video via Gemini successfully
-- Output JSON matches the expected schema
-- No org credentials remain in code
+Exit: the dashboard shows upload results reliably and logs carry actionable errors.
 
-## Phase 2: Streamlit Frontend — Local Testing
+## Phase 3 — Local integration (optional diagnostic path)
 
-**Objective:** Get the Streamlit dashboard running locally with your credentials and S3 bucket.
+The local dashboard uploads to real S3. S3 invokes the AWS Lambda configured in its notification; it does not automatically run the local Python file. If needed, invoke `lambda_handler` locally with a simulated S3 event and verify that it downloads the video and writes JSON to the intended bucket. The existing local test harness only exercises Gemini analysis, so a separate invocation mechanism is needed. Do not run a second analysis unintentionally when the cloud trigger is active.
 
-### Tasks
-1. Move `unzipped_package/` contents into a `streamlit_app/` folder in the repo root.
-2. Update `app.py`:
-   - Replace hardcoded `DEFAULT_BUCKET = "s3-fall-detection-poc-gemini"` with env var `VIDEO_BUCKET_NAME`
-   - Replace hardcoded admin credentials with env var / Streamlit secrets loading
-   - Remove org email/name from fallback auth config
-   - Keep version badge but bump to `v2.0.0` or `v1.0.0`
-3. Create `.streamlit/secrets.toml.example` with placeholder auth config (no real password hash).
-4. Generate your own password hash using `streamlit_authenticator.utilities.Hasher` for local `.streamlit/secrets.toml`.
-5. Configure `.streamlit/config.toml` (max upload 50MB, CORS off).
+- [ ] If using this path, verify local S3 read/write permissions and the output key, and inspect the JSON in the dashboard.
 
-### Manual Testing (Phase 2)
-- [ ] `streamlit run streamlit_app/app.py` starts without errors
-- [ ] Login page appears with your credentials
-- [ ] Can navigate S3 folders (root / parent / subfolders)
-- [ ] Can upload a video file (<25MB)
-- [ ] Video preview plays via presigned URL
-- [ ] JSON analysis files render in expanders (if any exist in bucket)
-- [ ] File size warning appears for files >25MB
+## Phase 4 — AWS resources and deployment preparation
 
-### Exit Criteria (Phase 2)
-- Streamlit runs locally on `http://localhost:8501`
-- Authentication works with your personal credentials
-- Video upload and preview function against your S3 bucket
-- `.gitignore` blocks secrets and build artifacts
+- [x] An S3 bucket and Lambda trigger exist; a prior upload reached Lambda.
+- [x] Identify the function, region, runtime, architecture, handler, existing layers and trigger filters.
+- [ ] Record a reproducible deployment process and rollback approach.
+- [ ] Review the Lambda execution role: it needs S3 read access to input objects, S3 write access to output objects and CloudWatch Logs permissions; grant CloudWatch metric permissions if metrics publishing is required. Scope resources appropriately.
+- [x] Filter notifications by `.mp4`, `.mov`, `.avi` and uppercase equivalents; a sample output triggered no additional invocation.
+- [ ] Verify URL-encoded S3 object keys and review multiple-record handling.
+- [ ] Correct the deployment process: include `lambda_function.py`, `logging_config.py` and the current `google-genai` dependencies. The existing `buildspec.yml` omits `logging_config.py` and is not the planned manual deployment route.
+- [x] Build dependencies for Linux Python 3.13 x86_64 and check imports in the matching Lambda container.
+- [ ] Review Lambda timeout, memory, temporary storage, supported Gemini model, network access, and API key configuration. Keep the key out of code and archives.
+- [x] Remove the duplicate Gemini generation call and decode S3 event object keys.
+- [ ] Review response handling and verify structured logging details.
 
-## Phase 3: Local End-to-End Integration
+Exit: a reviewable deployment artifact matches the function runtime, permissions, trigger and current code, with rollback available.
 
-## Phase 4: AWS Free Tier Infrastructure Setup
+## Phase 5 — Update Lambda and verify the cloud pipeline
 
-**Objective:** Provision the AWS resources needed for production deployment, staying within free tier limits.
+- [x] Deploy the updated package and confirm the Lambda update succeeded.
+- [x] Configure `GEMINI_API_KEY` and the required `GEMINI_MODEL` on Lambda; the output bucket and prefix use their defaults.
+- [x] Upload new videos, inspect the resulting JSON in the local dashboard, and confirm accurate results and one invocation per sample.
+- [x] Review a CloudWatch report after increasing memory to 256 MB; the sample used 169 MB.
+- [ ] Continue to monitor AWS and Gemini usage and investigate unexpected errors.
 
-### Tasks
-1. **S3 Bucket:** Create bucket for videos + analysis outputs. Skip versioning (costs more).
-2. **IAM Role for Lambda:** Create role with `AmazonS3ReadOnlyAccess` (or custom) + `CloudWatchLogs` write permissions.
-3. **IAM Role for Elastic Beanstalk:** Create role with S3 read/write access so Streamlit can list/upload to your bucket.
-4. **Lambda Function:** Create `VideoProcessorFunction` (Python 3.11), upload `lambda_function.py` + dependencies as ZIP manually (Console or CLI — no CodeBuild).
-5. **S3 Event Notification:** Configure PutObject trigger on your bucket to invoke the Lambda.
-6. **Elastic Beanstalk Application:** Create environment (Python platform) for Streamlit deployment.
-7. **Security Groups / VPC:** Default settings are fine for free tier.
+Exit: one new dashboard upload automatically produces valid JSON visible in the dashboard, without recursive events.
 
-### Manual Testing (Phase 4)
-- [ ] AWS Console: S3 bucket exists and is accessible
-- [ ] IAM roles created with least privilege
-- [ ] Lambda visible in console with correct runtime
+## Phase 6 — Local dashboard setup and personal use
 
-## Phase 5: Lambda Deployment & S3 Trigger Configuration
+The dashboard runs on the developer's computer. S3, Lambda, CloudWatch and Gemini remain external services; local-only hosting does not make their usage free. The account's original EC2 Free Tier period has expired, so no Elastic Beanstalk environment or public dashboard is planned.
 
-**Objective:** Deploy the Lambda function to AWS and wire it to S3 events.
+- [x] Confirm local dashboard login, S3 browsing, upload and analysis display work with the deployed pipeline.
+- [x] Document Python and dependency setup, local AWS authentication, `VIDEO_BUCKET_NAME`, region, Streamlit authentication configuration, and the command to start the app.
+- [x] Verify the upload success message and confirm the analysis appears after processing.
+- [ ] Confirm the dashboard can be restarted and used locally with no public hosting infrastructure.
 
-### Tasks
-1. **Package Lambda:** Zip `lambda_function.py` + installed dependencies (boto3, google-generativeai).
-2. **Upload to AWS:** Use AWS Console or `aws lambda update-function-code`.
-3. **Set environment variables** in Lambda config:
-   - `GEMINI_API_KEY`
-   - `OUTPUT_BUCKET`
-   - `OUTPUT_PREFIX=analysis/`
-   - `GEMINI_MODEL=models/gemini-2.5-pro`
-   - `METRICS_NAMESPACE=FallDetection`
-4. **Configure S3 Event Notification:** Bucket → Properties → Event notifications → Send to Lambda on `s3:ObjectCreated:*`.
-5. **Test via Console:** Upload a video directly to S3 (not via Streamlit) and confirm Lambda triggers and writes JSON.
+Exit: the dashboard is usable locally and its setup is documented for the personal repository.
 
-### Manual Testing (Phase 5)
-- [ ] AWS Console upload → Lambda triggers automatically
-- [ ] CloudWatch logs show successful execution
-- [ ] Analysis JSON appears in output prefix/folder
+## Phase 7 — End-to-end verification and cost review
 
-## Phase 6: Streamlit Deployment on Elastic Beanstalk (Free Tier)
+- [x] User completed the end-to-end checks and reported that everything is working.
+- [x] Review AWS Billing and Gemini usage as part of the user's Phase 7 checks. Continue monitoring: allowances and costs can change.
+- [ ] Clean up temporary resources that are no longer needed and confirm the cost monitoring remains active.
 
-**Objective:** Deploy the Streamlit frontend to Elastic Beanstalk for public access.
+Exit: the local dashboard and AWS processing flow work and observed costs are understood.
 
-### Tasks
-1. **Prepare deployment package:**
-   - `streamlit_app/app.py`
-   - `streamlit_app/requirements.txt`
-   - `streamlit_app/Procfile`
-   - `streamlit_app/.streamlit/config.toml`
-   - `.platform/nginx/conf.d/client-max-body.conf` (50MB limit)
-   - `.ebextensions/01_upload_limits.config` (50MB upload limit)
-2. **Do NOT commit** `.streamlit/secrets.toml` with real passwords. Use environment variables in EB configuration instead.
-3. **Create EB Application:** Python platform, single instance (free tier).
-4. **Configure EB Environment Variables:**
-   - `VIDEO_BUCKET_NAME`
-   - `AWS_REGION`
-   - `STREAMLIT_AUTH_CONFIG` (YAML string with your credentials) OR use `.ebextensions` to inject `secrets.toml`
-5. **Deploy:** Upload ZIP via EB Console or `eb deploy`.
-6. **Verify CNAME/URL:** Note the public Elastic Beanstalk URL.
+## Phase 8 — Repository and handoff
 
-### Manual Testing (Phase 6)
-- [ ] EB environment health is Green
-- [ ] Public URL loads Streamlit login page
-- [ ] Login works with your credentials
-- [ ] Can upload video via public URL
+- [ ] Review repository changes and remove unwanted deployment artifacts only after confirming they are no longer needed; preserve local credentials and the working virtual environment unless removal is explicitly intended.
+- [ ] Document the local-dashboard architecture, prerequisites, local setup, environment variables, Linux-compatible Lambda packaging, AWS permissions, testing, troubleshooting and costs in README; add screenshots or a demo if useful.
+- [ ] Review secret exclusions, add the intended license, and check setup from a clean clone.
+- [ ] Commit and push `dev`; consider a PR to `main` when the user is ready.
 
-## Phase 7: End-to-End Cloud Testing & Free Tier Validation
-
-**Objective:** Confirm everything works end-to-end in AWS and stays within free tier limits.
-
-### Tasks
-1. Record test videos:
-   - Video A: No fall (person walking normally)
-   - Video B: Actual fall (staged safely)
-   - Video C: Fake/acted fall
-2. Run full flow via public Streamlit URL for each video.
-3. Verify results:
-   - Video A → `fall: false`
-   - Video B → `fall: true`
-   - Video C → `fakefall: true` (if detectable) or review description
-4. Check AWS Billing Dashboard: Confirm $0.00 or negligible charges (free tier).
-5. Check CloudWatch metrics: Lambda latency, invocation count, errors.
-
-### Manual Testing (Phase 7)
-- [ ] All 3 test videos processed correctly
-- [ ] JSON results displayed in Streamlit
-- [ ] AWS billing shows free-tier usage only
-
-## Phase 8: GitHub Repository Preparation & Push
-
-**Objective:** Clean up the repo and push to your GitHub as a portfolio project.
-
-### Tasks
-1. **Remove artifacts:**
-   - Delete `aws-deployment-package-v2.3-25mb.zip` (org artifact)
-   - Delete `unzipped_package/` (extracted working copy, or move contents properly into `streamlit_app/`)
-   - Delete `__pycache__/`, `.venv/`, `build/`, `*.zip`
-2. **Write comprehensive `README.md`:**
-   - Project title & description
-   - Architecture diagram (text-based or Mermaid)
-   - Features (fall detection, S3 upload, Streamlit UI)
-   - Prerequisites (Python 3.11, AWS account, Gemini API key)
-   - Installation steps (`git clone`, `pip install`, `.env` setup)
-   - Local run instructions (`streamlit run`, `python lambda_function.py`)
-   - AWS deployment instructions (S3, Lambda, Elastic Beanstalk)
-   - Environment variables table
-   - Screenshots of the dashboard (add after Phase 7)
-   - License (MIT)
-3. **Add `LICENSE` file** (MIT).
-4. **Final `.gitignore` review** — confirm no secrets can leak.
-5. **Commit on `dev` branch** with descriptive message.
-6. **Push `dev` to GitHub.**
-7. **(Optional)** Create PR and merge to `main` when ready for public showcase.
-
-### Manual Testing (Phase 8)
-- [ ] `git status` shows only intended files (no `.env`, no secrets, no zip)
-- [ ] `pip install -r requirements.txt` works from clean clone
-- [ ] README instructions are accurate and followable by a stranger
-
-## Summary: Branch Strategy
-
-| Branch | Purpose | Status |
-|--------|---------|--------|
-| `main` | Production / public showcase | **Untouched** — only merge when complete |
-| `dev` | All development work | **Active** — implement phases here |
-
-## Recommended Order of Execution
-
-```
-Phase 0 → Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5 → Phase 6 → Phase 7 → Phase 8
-```
-
-Do not skip manual testing at the end of each phase. If a phase fails, fix it before moving to the next.
-
----
-
-**Document Location:** `Documentation/EXECUTION_PLAN.md`  
-**Last Updated:** 12/9/2026  
-**Next Action:** Start Phase 0
-- [ ] Public GitHub repo URL works
-
-### Exit Criteria (Phase 8)
-- Repository is clean, public-ready, and showcases your work
-- `main` branch remains stable; `dev` has all the work
-- [ ] No error logs in Lambda CloudWatch
-
-### Exit Criteria (Phase 7)
-- Production-like flow verified end-to-end
-- Zero unexpected AWS charges
-- [ ] Can view videos and JSON analysis
-
-### Exit Criteria (Phase 6)
-- Streamlit accessible via public Elastic Beanstalk URL
-- Full upload → analyze → view flow works in the cloud
-- [ ] JSON content is valid and matches expected schema
-
-### Exit Criteria (Phase 5)
-- S3 upload automatically triggers Lambda
-- Analysis JSON is written to S3 without manual intervention
-- [ ] Elastic Beanstalk environment launched successfully
-
-### Exit Criteria (Phase 4)
-- All AWS resources provisioned within free tier
-- Lambda can be invoked manually from console
-
-**Objective:** Connect Lambda + Streamlit locally using real S3 + Gemini, simulating the full production flow without deploying to AWS yet.
-
-### Tasks
-1. Create an S3 bucket in your AWS account (free tier) for testing.
-2. Configure Lambda environment variables locally (`GEMINI_API_KEY`, `OUTPUT_BUCKET`, `OUTPUT_PREFIX`, etc.).
-3. Manually trigger the flow:
-   - Upload a video to S3 via Streamlit UI
-   - Run Lambda locally (simulate S3 event) to process that video
-   - Verify analysis JSON appears in S3
-   - Refresh Streamlit and confirm JSON appears alongside the video
-4. Test edge cases:
-   - Video with no fall → `fall: false`
-   - Video with a fall → `fall: true`
-   - Corrupted/empty file → error handling
-
-### Manual Testing (Phase 3)
-- [ ] Video uploaded via Streamlit lands in S3
-- [ ] Local Lambda processes it and writes JSON back to S3
-- [ ] Streamlit dashboard displays both video and analysis JSON
-- [ ] Fall detection result matches ground truth (you know what's in your video)
-- [ ] JSON key names match what Streamlit expects to render
-
-### Exit Criteria (Phase 3)
-- Full loop works: Streamlit upload → S3 → Lambda → Gemini → S3 JSON → Streamlit display
-- No hardcoded org secrets anywhere
+Exit: the repository is understandable and reproducible, with no secrets committed.

@@ -218,3 +218,4 @@ streamlit_app/.streamlit/secrets.toml
 .envrc
 *.zip
 unzipped_package/
+lambda-package-*/
