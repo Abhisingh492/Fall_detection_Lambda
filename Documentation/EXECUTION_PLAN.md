@@ -2,7 +2,7 @@
 
 **Last updated:** 12 December 2026
 **Goal:** Run the Streamlit dashboard locally, process uploaded videos with the existing AWS Lambda and Gemini, and document the project in a personal repository.
-**Scope:** Personal local dashboard; no public website or dashboard hosting. The S3 bucket and Lambda remain on AWS. Gemini only; manual Lambda deployment, with no CodeBuild or CI/CD. Keep `main` untouched until the work is ready for review.
+**Scope:** Personal local dashboard; no public website or dashboard hosting. The S3 bucket and Lambda remain on AWS. Gemini only; manual Lambda deployment, with no CodeBuild or CI/CD. The working project is on `main`, the sole local and remote branch.
 
 ## Architecture and current position
 
@@ -103,9 +103,11 @@ Exit: the local dashboard and AWS processing flow work and observed costs are un
 
 ## Phase 8 — Repository and handoff
 
+The obsolete deployment ZIP was removed from the current tree and rewritten out of the cleaned repository history before updating GitHub. The old checkout and existing clones can still contain it; rotate any credentials from the archive if still in use.
+
 - [ ] Review repository changes and remove unwanted deployment artifacts only after confirming they are no longer needed; preserve local credentials and the working virtual environment unless removal is explicitly intended.
 - [ ] Document the local-dashboard architecture, prerequisites, local setup, environment variables, Linux-compatible Lambda packaging, AWS permissions, testing, troubleshooting and costs in README; add screenshots or a demo if useful.
 - [ ] Review secret exclusions, add the intended license, and check setup from a clean clone.
-- [ ] Commit and push `dev`; consider a PR to `main` when the user is ready.
+- [x] Move the working project to `main` and push the cleaned history to GitHub; remove the local `dev` branch. GitHub has only `main`.
 
 Exit: the repository is understandable and reproducible, with no secrets committed.
