@@ -107,7 +107,8 @@ The obsolete deployment ZIP was removed from the current tree and rewritten out 
 
 - [ ] Review repository changes and remove unwanted deployment artifacts only after confirming they are no longer needed; preserve local credentials and the working virtual environment unless removal is explicitly intended.
 - [ ] Document the local-dashboard architecture, prerequisites, local setup, environment variables, Linux-compatible Lambda packaging, AWS permissions, testing, troubleshooting and costs in README; add screenshots or a demo if useful.
-- [ ] Review secret exclusions, add the intended license, and check setup from a clean clone.
+- [x] Review secret exclusions and add the MIT license. A basic key-pattern scan found no matches in tracked source; confirm old archive credentials have been replaced if still active.
+- [ ] Check setup from a clean clone with independently configured credentials.
 - [x] Move the working project to `main` and push the cleaned history to GitHub; remove the local `dev` branch. GitHub has only `main`.
 
 Exit: the repository is understandable and reproducible, with no secrets committed.

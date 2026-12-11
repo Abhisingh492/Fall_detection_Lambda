@@ -72,3 +72,7 @@ When updating Lambda, include `lambda_function.py`, `logging_config.py`, and com
 - **Upload appears but analysis does not:** check the S3 notification filters, Lambda invocation and CloudWatch logs; confirm the Lambda model and key are configured. Do not share credentials or raw sensitive logs.
 - **Dashboard shows old results:** refresh the app and navigate to the relevant analysis folder. Analysis is asynchronous.
 - **Costs:** no public dashboard is hosted. S3 storage and requests, Lambda, CloudWatch and Gemini usage can still incur charges; check AWS Billing and Google usage. Budget alerts do not cap spending.
+
+## License
+
+This project is available under the [MIT License](LICENSE).
