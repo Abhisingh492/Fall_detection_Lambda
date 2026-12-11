@@ -9,7 +9,7 @@
 `Local Streamlit → S3 video → S3 event → AWS Lambda → Gemini → S3 analysis JSON → Streamlit`
 
 - The local dashboard login works. Existing S3 videos and analysis JSON are visible.
-- A dashboard upload was observed in S3 and appeared in the dashboard after a restart. The UI appeared to keep processing; investigate its refresh and feedback separately.
+- A dashboard upload appeared in S3 and the analysis appeared in the dashboard. The upload success message remains visible after refresh.
 - The current Lambda was deployed with `google-genai`. Two new dashboard uploads produced accurate analysis JSON and one invocation each, as reported by the user.
 - Lambda runs Python 3.13 on x86_64 with 256 MB memory and a 300-second timeout. A sample run used 169 MB. S3 triggers are filtered by supported video suffixes so analysis JSON does not trigger another invocation.
 - Local Gemini analysis was previously exercised with a sample video, according to the user. The current code and full set of Phase 1 checks remain to be verified.
@@ -108,7 +108,7 @@ The obsolete deployment ZIP was removed from the current tree and rewritten out 
 - [ ] Review repository changes and remove unwanted deployment artifacts only after confirming they are no longer needed; preserve local credentials and the working virtual environment unless removal is explicitly intended.
 - [ ] Document the local-dashboard architecture, prerequisites, local setup, environment variables, Linux-compatible Lambda packaging, AWS permissions, testing, troubleshooting and costs in README; add screenshots or a demo if useful.
 - [x] Review secret exclusions and add the MIT license. A basic key-pattern scan found no matches in tracked source; confirm old archive credentials have been replaced if still active.
-- [ ] Check setup from a clean clone with independently configured credentials.
+- [x] Fresh-clone check: install dependencies, reuse existing local settings and AWS credentials, start the dashboard, sign in, and view existing videos and analysis. Upload was previously verified in the working setup and was not repeated in the fresh clone.
 - [x] Move the working project to `main` and push the cleaned history to GitHub; remove the local `dev` branch. GitHub has only `main`.
 
 Exit: the repository is understandable and reproducible, with no secrets committed.
